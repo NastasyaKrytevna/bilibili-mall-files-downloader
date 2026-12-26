@@ -1,0 +1,242 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>B站会员购仅app查看文件下载工作台</title>
+<style>*{box-sizing:border-box}body{margin:0;color:#222;font:15px/1.6 system-ui,'Microsoft YaHei',sans-serif}main{max-width:780px;margin:auto;padding:54px 24px}header,.line{display:flex;align-items:center;gap:12px}header{justify-content:space-between;border-bottom:2px solid;padding-bottom:20px}small,label{color:#555}h1{font-size:30px;margin:2px 0;line-height:1.25}h2{font-size:17px;overflow-wrap:anywhere}label{display:block;margin:18px 0 5px}input,select,button{font:inherit;border:1px solid #ccc;background:white;color:inherit;padding:9px 12px;border-radius:5px}input,select{width:100%;min-width:0;background:#f7f7f7}button{cursor:pointer;white-space:nowrap}button:disabled{opacity:.45;cursor:default}button:hover:enabled{border-color:#222}.main{background:#222;color:white;margin:18px 0}progress{width:100%;height:6px;accent-color:#222}dialog{border:1px solid #222;padding:20px;text-align:center;max-width:92%;border-radius:6px}dialog::backdrop{background:#0006}#qr{width:235px;max-width:100%;display:block;margin:auto}p{overflow-wrap:anywhere}p:empty{display:none}.hint{font-size:13px;color:#555;margin:10px 0 0}ul#files{list-style:none;margin:12px 0 0;padding:0;border-top:1px dashed #ccc}ul#files li{display:flex;gap:10px;align-items:center;padding:7px 2px;border-bottom:1px dashed #ccc;font-size:13px}ul#files .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}ul#files .size{color:#555;white-space:nowrap;font-variant-numeric:tabular-nums}ul#files .state{min-width:86px;text-align:right;white-space:nowrap;color:#555}@media(max-width:520px){main{padding:26px 16px}h1{font-size:21px}.line{gap:8px}}</style>
+<main><header><div><small>哔哩哔哩 · 本地工作台</small><h1>B站会员购仅app查看文件下载工作台</h1></div><button id="account" disabled>扫码登录</button></header>
+<form id="lookup"><label for="link">工房订单链接（或订单号）</label><div class="line"><input id="link" required autocomplete="off" placeholder="https://gf.bilibili.com/order/hyg-download/…"><button id="parse" disabled>读取订单</button></div></form>
+<h2 id="orderInfo"></h2><ul id="files" hidden></ul>
+<label for="folder">保存目录</label><div class="line"><input id="folder" spellcheck="false" placeholder="例如 D:\资料\文件"><button type="button" id="browse">浏览…</button><button type="button" id="open">打开目录</button></div><p class="hint" id="dirHint"></p>
+<div class="line"><button id="start" class="main" disabled>下载文件 ↓</button><button id="cancel" hidden>取消</button></div><progress id="bar" value="0" max="100"></progress><p id="status" role="status"></p>
+<p class="hint">扫码登录成功后，登录状态才会保存在本机；点右上角「清除本机登录」可删除本机保存的登录。仅支持手机 APP 在线查看的文件也能下载。</p></main>
+<dialog id="modal"><h2>用哔哩哔哩 App 扫码</h2><img id="qr" alt="本次登录二维码" hidden><p id="scan" role="status"></p><button id="close">关闭</button></dialog>
+<script>
+(function () {
+  'use strict';
+  if (location.protocol === 'file:') {
+    var sub = document.createElement('div');
+    sub.style.cssText = 'padding:60px 0';
+    sub.innerHTML = '<h2>请通过 Start.cmd 启动工作台</h2>' +
+      '<p>不能直接双击打开 web/index.html，页面本身没有后端服务。</p>' +
+      '<p>请双击工作台文件夹里的 <b>Start.cmd</b>，命令行窗口出现地址后，浏览器会自动打开 <b>http://127.0.0.1:18999/</b>。</p>';
+    document.querySelector('main').replaceChildren(sub);
+    return;
+  }
+  const $ = function (id) { return document.getElementById(id); };
+  let logged = false, expired = false, parsed = null, job = null, scanId = 0, submitting = false, folderTouched = false;
+
+  async function api(action, data) {
+    let r;
+    try {
+      r = await fetch('/api/' + action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data || {}) });
+    } catch (e) {
+      throw new Error('无法连接本地工作台：请确认 Start.cmd 的窗口仍在运行，并通过 http://127.0.0.1:18999/ 打开本页面');
+    }
+    const j = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error((j && j.error) || ('请求失败（HTTP ' + r.status + '）'));
+    return j || {};
+  }
+  function fmt(b) {
+    b = Number(b) || 0;
+    return b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
+  }
+  function setStatus(t) { $('status').textContent = t || ''; }
+
+  function update() {
+    const busy = submitting || !!(job && job.active);
+    $('account').disabled = busy;
+    $('account').textContent = logged ? '清除本机登录' : '扫码登录';
+    $('parse').disabled = !logged || expired || busy;
+    $('start').disabled = busy || !logged || expired;
+    $('cancel').hidden = !busy;
+  }
+
+  function renderFiles() {
+    const box = $('files');
+    box.textContent = '';
+    let source = [];
+    if (job && job.items && job.items.length) {
+      source = job.items.map(function (i) {
+        return { name: i.name, size: i.size, state: i.state, got: i.got, error: i.error };
+      });
+    } else if (parsed && parsed.files) {
+      source = parsed.files.map(function (f) { return { name: f.name, size: f.size, state: '等待', got: 0 }; });
+    }
+    if (!source.length) { box.hidden = true; return; }
+    box.hidden = false;
+    source.forEach(function (f) {
+      const li = document.createElement('li');
+      const n = document.createElement('span'); n.className = 'name'; n.textContent = f.name; n.title = f.error || f.name;
+      const s = document.createElement('span'); s.className = 'size'; s.textContent = fmt(f.size);
+      const st = document.createElement('span'); st.className = 'state';
+      if (f.state === '下载中' && f.size) st.textContent = '下载中 ' + Math.floor((f.got || 0) * 100 / f.size) + '%';
+      else st.textContent = f.state || '';
+      li.appendChild(n); li.appendChild(s); li.appendChild(st);
+      box.appendChild(li);
+    });
+  }
+
+  async function state() {
+    try {
+      const s = await api('state');
+      const wasLogged = logged;
+      logged = !!s.loggedIn;
+      expired = !!s.expired;
+      if (!folderTouched) $('folder').value = s.folder || '';
+      $('dirHint').textContent = s.folder
+        ? '已记住的目录：' + s.folder
+        : '首次使用请填写或点「浏览…」选择保存目录；之后再打开会自动填入上次的目录';
+      job = s.job || null;
+      if (job && (job.active || job.state !== 'idle')) {
+        $('bar').value = job.percent || 0;
+        if (job.msg) setStatus(job.msg);
+        if (job.folder && !folderTouched) $('folder').value = job.folder;
+        if (job.title) $('orderInfo').textContent = job.title + (job.order ? ' · 订单号 ' + job.order : '');
+      } else {
+        $('bar').value = 0;
+      }
+      if (wasLogged && !logged) setStatus('登录会话已失效，请重新扫码登录');
+      update();
+      renderFiles();
+    } catch (e) {
+      $('account').textContent = '扫码登录';
+      setStatus(e.message);
+    }
+    setTimeout(state, 1000);
+  }
+
+  // ---- 扫码登录 ----
+  function stopScan(cancelQr) {
+    scanId++;
+    if ($('modal').open) $('modal').close();
+    $('qr').removeAttribute('src');
+    if (cancelQr) api('cancel_qr').catch(function () {});
+  }
+  $('close').onclick = function () { stopScan(true); };
+  $('modal').oncancel = function (e) { e.preventDefault(); stopScan(true); };
+
+  async function openScan() {
+    const id = ++scanId;
+    $('qr').hidden = true;
+    $('scan').textContent = '正在获取二维码…';
+    $('modal').showModal();
+    try {
+      const j = await api('qr');
+      if (scanId !== id) return;
+      $('qr').src = 'data:image/png;base64,' + j.png;
+      $('qr').hidden = false;
+      $('scan').textContent = '请用哔哩哔哩 App 扫码，并在手机上点「确认登录」';
+      while (scanId === id) {
+        await new Promise(function (r) { setTimeout(r, 2000); });
+        if (scanId !== id) return;
+        const s = await api('poll');
+        if (scanId !== id) return;
+        if (s.done) {
+          stopScan(false);
+          setStatus('登录成功' + (s.uname ? '：' + s.uname : ''));
+          await state();
+          break;
+        }
+        if (s.expired) {
+          $('qr').hidden = true;
+          $('scan').textContent = s.message || '二维码已失效，请关闭后重新点「扫码登录」';
+          break;
+        }
+        $('scan').textContent = s.message || '等待扫码';
+      }
+    } catch (e) {
+      if ($('modal').open) { $('qr').hidden = true; $('scan').textContent = e.message; }
+      else setStatus(e.message);
+    }
+  }
+
+  $('account').onclick = async function () {
+    if (logged) {
+      if (!confirm('清除此工具保存的本机登录？')) return;
+      try {
+        await api('logout');
+        parsed = null; job = null;
+        $('orderInfo').textContent = '';
+        await state();
+        setStatus('已清除本机登录，下次使用需重新扫码');
+      } catch (e) { setStatus(e.message); }
+      return;
+    }
+    openScan();
+  };
+
+  // ---- 订单 / 目录 / 下载 ----
+  $('link').addEventListener('input', function () {
+    parsed = null; $('orderInfo').textContent = ''; renderFiles();
+  });
+  let folderSaveTimer = 0;
+  function saveFolderSoon(delay) {
+    clearTimeout(folderSaveTimer);
+    const v = $('folder').value.trim();
+    if (!v) return;
+    folderSaveTimer = setTimeout(function () {
+      api('save_folder', { folder: v }).then(function (r) {
+        if (r && r.folder) $('dirHint').textContent = '已记住的目录：' + r.folder;
+      }).catch(function () {});
+    }, delay);
+  }
+  $('folder').addEventListener('input', function () { folderTouched = true; saveFolderSoon(700); });
+  $('folder').addEventListener('change', function () { folderTouched = true; saveFolderSoon(0); });
+
+  $('lookup').addEventListener('submit', async function (e) {
+    e.preventDefault();
+    if (!logged) { setStatus('请先扫码登录'); return; }
+    if (expired) { setStatus('登录已失效，请点右上角「清除本机登录」后重新扫码'); return; }
+    const link = $('link').value.trim();
+    submitting = true; update();
+    setStatus('正在读取订单…');
+    try {
+      const r = await api('parse', { link: link });
+      parsed = r;
+      $('orderInfo').textContent = r.title + ' · 订单号 ' + r.orderId + ' · 共 ' + r.files.length + ' 个文件';
+      const total = r.files.reduce(function (a, f) { return a + (Number(f.size) || 0); }, 0);
+      setStatus('读取成功，共 ' + fmt(total) + '（“仅支持手机APP在线查看”的答案也会一并下载）');
+      renderFiles();
+    } catch (err) { setStatus(err.message); }
+    submitting = false; update();
+  });
+
+  $('browse').onclick = async function () {
+    const b = $('browse');
+    b.disabled = true; b.textContent = '选择中…';
+    try {
+      const r = await api('folder', { folder: $('folder').value.trim() });
+      if (r.folder) { $('folder').value = r.folder; folderTouched = true; }
+    } catch (e) { setStatus(e.message); }
+    finally { b.disabled = false; b.textContent = '浏览…'; }
+  };
+
+  $('open').onclick = async function () {
+    try {
+      await api('open', { folder: $('folder').value.trim() });
+      setStatus('已打开目录：' + $('folder').value.trim());
+    } catch (e) { setStatus(e.message); }
+  };
+
+  $('start').onclick = async function () {
+    if (!logged) { setStatus('请先扫码登录'); return; }
+    const link = $('link').value.trim();
+    if (!link) { setStatus('请先粘贴工房订单链接'); return; }
+    if (!$('folder').value.trim()) { setStatus('请先填写或点「浏览…」选择保存目录'); return; }
+    submitting = true; update();
+    setStatus('正在提交任务…');
+    try {
+      await api('start', { link: link, folder: $('folder').value.trim() });
+      parsed = null;
+      setStatus('任务已提交，开始下载…');
+    } catch (e) { setStatus(e.message); }
+    submitting = false; update();
+    state();
+  };
+
+  $('cancel').onclick = async function () {
+    try { await api('cancel'); setStatus('正在取消…'); } catch (e) { setStatus(e.message); }
+  };
+
+  update();
+  state();
+})();
+</script>
+</html>
